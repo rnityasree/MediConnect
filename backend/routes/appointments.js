@@ -2,28 +2,38 @@ const express = require('express');
 const router = express.Router();
 const Patient = require('../models/Patient');
 const Appointment = require('../models/Appointment');
+const Query = require('../models/Query');
+const { triageQuery, getPrecautions, LANGUAGES } = require('../utils/medicalAI');
 
-// Create a Patient and Appointment
+const cleanLang = (code) => (LANGUAGES[code] ? code : 'en');
+
+// =====================================================================
+// APPOINTMENTS
+// =====================================================================
+
+// POST /api/appointments/schedule: create a patient + appointment
 router.post('/schedule', async (req, res) => {
   try {
     const { name, phoneNumber, medicalConditions, doctorName, appointmentDate } = req.body;
 
-    const newPatient = new Patient({
-      name,
-      phoneNumber,
-      medicalConditions
-    });
-    const savedPatient = await newPatient.save();
+    if (!name?.trim() || !phoneNumber?.trim() || !doctorName?.trim()) {
+      return res.status(400).json({ error: 'Patient name, phone number and doctor are required.' });
+    }
 
-    const newAppointment = new Appointment({
+    const savedPatient = await new Patient({
+      name: name.trim(),
+      phoneNumber: phoneNumber.trim(),
+      medicalConditions: Array.isArray(medicalConditions) ? medicalConditions : []
+    }).save();
+
+    const savedAppointment = await new Appointment({
       patientId: savedPatient._id,
-      doctorName,
-      appointmentDate
-    });
-    const savedAppointment = await newAppointment.save();
+      doctorName: doctorName.trim(),
+      appointmentDate: appointmentDate || new Date()
+    }).save();
 
     res.status(201).json({
-      message: "Appointment scheduled successfully!",
+      message: 'Appointment scheduled successfully!',
       patient: savedPatient,
       appointment: savedAppointment
     });
@@ -32,137 +42,135 @@ router.post('/schedule', async (req, res) => {
   }
 });
 
-// Get all appointments
+// GET /api/appointments/all: all appointments, soonest first
 router.get('/all', async (req, res) => {
   try {
-    const appointments = await Appointment.find().populate('patientId');
+    const appointments = await Appointment.find().populate('patientId').sort({ appointmentDate: 1 });
     res.status(200).json(appointments);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
-// Import the fresh Query model at the top or use it inline
-const Query = require('../models/Query');
 
-// 3. ROUTE: Submit a new voice-transcribed query from a patient
-// POST http://localhost:5000/api/appointments/query
-router.post('/query', async (req, res) => {
+// DELETE /api/appointments/delete/:id: delete an appointment and its patient record
+router.delete('/delete/:id', async (req, res) => {
   try {
-    const { patientName, transcribedText } = req.body;
+    const appointment = await Appointment.findById(req.params.id);
+    if (!appointment) return res.status(404).json({ message: 'Appointment not found' });
 
-    const newQuery = new Query({
-      patientName,
-      transcribedText
-    });
+    await Patient.findByIdAndDelete(appointment.patientId);
+    await Appointment.findByIdAndDelete(req.params.id);
 
-    const savedQuery = await newQuery.save();
-    res.status(201).json({
-      message: "Patient voice inquiry submitted successfully!",
-      query: savedQuery
-    });
+    res.status(200).json({ message: 'Clinical record deleted successfully.' });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
-// 4. ROUTE: Get all pending patient queries (For the Doctor Dashboard View)
-// GET http://localhost:5000/api/appointments/queries
+// =====================================================================
+// VOICE QUERIES (patient inbox for the doctor)
+// =====================================================================
+
+// POST /api/appointments/query: patient voice query → AI triage + English translation
+router.post('/query', async (req, res) => {
+  try {
+    const { patientName, transcribedText } = req.body;
+    const language = cleanLang(req.body.language);
+
+    if (!patientName?.trim() || !transcribedText?.trim()) {
+      return res.status(400).json({ error: 'Patient name and message are required.' });
+    }
+
+    const triage = await triageQuery(transcribedText.trim(), language);
+
+    const savedQuery = await new Query({
+      patientName: patientName.trim(),
+      transcribedText: transcribedText.trim(),
+      language,
+      ...triage
+    }).save();
+
+    res.status(201).json({ message: 'Patient voice inquiry submitted successfully!', query: savedQuery });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// GET /api/appointments/queries: urgent first, then newest
 router.get('/queries', async (req, res) => {
   try {
-    const queries = await Query.find().sort({ createdAt: -1 }); // Shows newest items first
+    const order = { urgent: 0, soon: 1, routine: 2 };
+    const queries = await Query.find().sort({ createdAt: -1 }).lean();
+    queries.sort((a, b) => (order[a.urgency] ?? 2) - (order[b.urgency] ?? 2));
     res.status(200).json(queries);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
-// 5. ROUTE: Fetch tailored health precautions based on a patient's specific conditions
-// POST http://localhost:5000/api/appointments/precautions
+
+// PATCH /api/appointments/query/:id/status: doctor marks Pending / Reviewed / Responded
+router.patch('/query/:id/status', async (req, res) => {
+  try {
+    const { status } = req.body;
+    if (!['Pending', 'Reviewed', 'Responded'].includes(status)) {
+      return res.status(400).json({ error: 'Invalid status' });
+    }
+    const query = await Query.findByIdAndUpdate(req.params.id, { status }, { new: true });
+    if (!query) return res.status(404).json({ error: 'Query not found' });
+    res.json(query);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// DELETE /api/appointments/query/:id
+router.delete('/query/:id', async (req, res) => {
+  try {
+    await Query.findByIdAndDelete(req.params.id);
+    res.json({ message: 'Query deleted.' });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// =====================================================================
+// AI PRECAUTIONS ANALYSER
+// =====================================================================
+
+// POST /api/appointments/precautions  { conditions: [], language }
 router.post('/precautions', async (req, res) => {
   try {
     const { conditions } = req.body;
+    const language = cleanLang(req.body.language);
 
-    if (!conditions || !Array.isArray(conditions) || conditions.length === 0) {
-      return res.status(400).json({ error: "Please provide an array of medical conditions." });
+    if (!Array.isArray(conditions) || conditions.length === 0) {
+      return res.status(400).json({ error: 'Please provide at least one medical condition.' });
     }
 
-    // PRODUCTION BLUEPRINT: This is exactly how you connect to the official OpenAI SDK
-    /*
-    const { OpenAI } = require('openai');
-    const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
-    const completion = await openai.chat.completions.create({
-      model: "gpt-4o-mini",
-      messages: [{ role: "user", content: `Provide medical precautions for: ${conditions.join(', ')}` }],
-    });
-    const aiResponse = completion.choices[0].message.content;
-    */
-
-    // INTELLIGENT RUNTIME FALLBACK: Generates smart, tailored medical text instantly offline
-    const smartPrecautionEngine = {
-      "asthma": {
-        precautions: "Keep your rescue inhaler with you at all times. Avoid known environmental triggers like dust, pollen, or heavy smoke.",
-        riskFactors: "Cold air exposure, intense cardio exercises without pre-medication, and sudden respiratory infections.",
-        measures: "Monitor your peak flow rates daily. Stay updated on annual flu vaccinations to prevent acute secondary complications."
-      },
-      "high blood pressure": {
-        precautions: "Maintain a strict low-sodium dietary regimen (dash diet). Limit intake of processed foods and caffeine.",
-        riskFactors: "High chronic stress profiles, sedentary lifestyle patterns, and inconsistent medication compliance.",
-        measures: "Log your blood pressure readings twice daily (morning and evening). Limit alcohol consumption and prioritize regular physical activity."
-      }
-    };
-
-    // Combine responses for any conditions found in the incoming request array
-    let tailoredPrecautions = [];
-    let tailoredRisks = [];
-    let tailoredMeasures = [];
-
-    conditions.forEach(cond => {
-      const lowerCond = cond.toLowerCase().trim();
-      if (smartPrecautionEngine[lowerCond]) {
-        tailoredPrecautions.push(`${cond}: ${smartPrecautionEngine[lowerCond].precautions}`);
-        tailoredRisks.push(`${cond}: ${smartPrecautionEngine[lowerCond].riskFactors}`);
-        tailoredMeasures.push(`${cond}: ${smartPrecautionEngine[lowerCond].measures}`);
-      }
-    });
-
-    // Fallback if the user enters a custom condition not in our local development dictionary
-    if (tailoredPrecautions.length === 0) {
-      tailoredPrecautions.push("Consult your primary care physician for custom guidance relative to this specific condition profile.");
-      tailoredRisks.push("Unmonitored self-treatment parameters without a verified baseline clinical assessment.");
-      tailoredMeasures.push("Schedule a comprehensive routine screening to map out targeted preventative steps.");
-    }
-
-    res.status(200).json({
-      targetConditions: conditions,
-      aiPrecautionSummary: tailoredPrecautions.join(" "),
-      associatedRiskFactors: tailoredRisks.join(" "),
-      recommendedMeasures: tailoredMeasures.join(" ")
-    });
-
+    const result = await getPrecautions(conditions.slice(0, 5).map(String), language);
+    res.status(200).json({ targetConditions: conditions, language, ...result });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
-// 6. ROUTE: Delete an appointment and its associated patient record
-// DELETE http://localhost:5000/api/appointments/delete/:id
-router.delete('/delete/:id', async (req, res) => {
+
+// =====================================================================
+// APPOINTMENT STATUS (keep after the /query routes)
+// =====================================================================
+
+// PATCH /api/appointments/:id/status: Scheduled / Completed / Cancelled
+router.patch('/:id/status', async (req, res) => {
   try {
-    const appointmentId = req.params.id;
-
-    // 1. Find the appointment first to grab the patientId
-    const appointment = await Appointment.findById(appointmentId);
-    if (!appointment) {
-      return res.status(404).json({ message: "Appointment not found" });
+    const { status } = req.body;
+    if (!['Scheduled', 'Completed', 'Cancelled'].includes(status)) {
+      return res.status(400).json({ error: 'Invalid status' });
     }
-
-    // 2. Delete the associated patient record
-    await Patient.findByIdAndDelete(appointment.patientId);
-
-    // 3. Delete the appointment record itself
-    await Appointment.findByIdAndDelete(appointmentId);
-
-    res.status(200).json({ message: "Clinical record deleted successfully from local DB!" });
+    const appt = await Appointment.findByIdAndUpdate(req.params.id, { status }, { new: true }).populate('patientId');
+    if (!appt) return res.status(404).json({ error: 'Appointment not found' });
+    res.json(appt);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
+
 module.exports = router;

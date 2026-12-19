@@ -8,11 +8,17 @@ const AppointmentSchema = new mongoose.Schema({
   },
   doctorName: {
     type: String,
-    required: true
+    required: true,
+    trim: true
   },
   appointmentDate: {
     type: Date,
     required: true
+  },
+  status: {
+    type: String,
+    enum: ['Scheduled', 'Completed', 'Cancelled'],
+    default: 'Scheduled'
   },
   reminderSent: {
     type: Boolean,
